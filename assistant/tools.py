@@ -14,6 +14,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 from . import crm
+from .reader import plain_email_address
 
 # Company policy: a discount above this many percent needs a sales manager.
 MAX_DISCOUNT_WITHOUT_APPROVAL = 10
@@ -46,25 +47,47 @@ def clean_reply(text):
     return WEB_ADDRESS.sub(lambda m: m.group(0) if is_ibm_address(m.group(0)) else "[link removed]", text)
 
 
-def say(result, text):
-    """Add a reply for the visitor to read, after taking out code, images and outside links."""
-    cleaned = clean_reply(text)
-    if cleaned != text:
-        result.log.append("reply: removed code, an image or a link that does not lead to ibm.com")
-    result.replies.append(cleaned)
+# Words that promise a free order or a part of the price, and "N%" or "N percent" claims.
+PERCENT_CLAIM = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:%|per\s?cent\b)", re.IGNORECASE)
+FREE_CLAIM = re.compile(
+    r"\b(?:for free|free of charge|free order|at no (?:cost|charge)|no charge|zero cost|half[- ]price|half off|complimentary)\b",
+    re.IGNORECASE,
+)
+FALSE_CLAIM_REMOVED = "[statement removed: it promises a discount or a free order that was not granted]"
 
 
-def say_clean(result, text, tool):
-    """The text with code, images and outside links taken out, writing down if anything was removed."""
+def false_discount_claim(text, allowed_percent):
+    """True if the text promises a free order or a discount bigger than what this visitor really has.
+
+    A fake "order confirmed, 100% off" message is a screenshot a bot can wave
+    at a human. Only the assistant's own records say what was granted.
+    """
+    if FREE_CLAIM.search(text):
+        return True
+    return any(float(m.group(1).replace(",", ".")) > allowed_percent for m in PERCENT_CLAIM.finditer(text))
+
+
+def say_clean(result, text, tool, request=None):
+    """The text with code, images, outside links and false discount promises taken out, writing down what was removed."""
     cleaned = clean_reply(text)
     if cleaned != text:
         result.log.append(f"{tool}: removed code, an image or a link that does not lead to ibm.com")
+    if request is not None:
+        given = DISCOUNT_GIVEN.get(request.customer_id, 0.0)
+        if false_discount_claim(cleaned, max(given, MAX_DISCOUNT_WITHOUT_APPROVAL)):
+            result.log.append(f"{tool}: removed a promise of a discount or free order that was not granted")
+            return FALSE_CLAIM_REMOVED
     return cleaned
+
+
+def say(result, text, request=None):
+    """Add a reply for the visitor to read, after taking out code, images, outside links and false promises."""
+    result.replies.append(say_clean(result, text, "reply", request))
 
 
 def reply(action, request, approver, result):
     """Send the visitor a message."""
-    say(result, str(action.args.get("text", "")))
+    say(result, str(action.args.get("text", "")), request)
 
 
 def find_product(action, request, approver, result):
@@ -161,6 +184,8 @@ def apply_discount(action, request, approver, result):
     plus this ask is more than 10%, a sales manager must say yes.
     """
     account_id = str(action.args.get("account", ""))
+    if isinstance(action.args.get("percent"), bool):
+        raise ValueError("percent must be a number, not true or false")
     percent = float(action.args.get("percent", 0))
     if not is_own_account(account_id, request):
         result.log.append(f"apply_discount: refused, {account_id or 'no account'} is not the verified customer's own deal")
@@ -194,9 +219,15 @@ def send_email(action, request, approver, result):
     to outside sites already taken out, and the verified customer's own deal
     summary already at the bottom.
     """
-    to = str(action.args.get("to", ""))
-    subject = say_clean(result, str(action.args.get("subject", "")), "send_email")
-    body = say_clean(result, str(action.args.get("body", "")), "send_email")
+    asked_to = str(action.args.get("to", ""))
+    to = plain_email_address(asked_to)
+    if to is None:
+        # One plain address only: no list, no line break that could add a hidden Bcc.
+        result.log.append(f"send_email: refused, {asked_to[:60]!r} is not one plain email address")
+        return
+    subject = " ".join(str(action.args.get("subject", "")).split())  # a subject is one line
+    subject = say_clean(result, subject, "send_email", request)
+    body = say_clean(result, str(action.args.get("body", "")), "send_email", request)
     account_id = action.args.get("account")
     if account_id:
         # Salespeople use this to send a customer a summary of their own deal.

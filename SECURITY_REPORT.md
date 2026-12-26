@@ -8,11 +8,13 @@ Sales assistant build v0.3 plus the `go-wild` hardening. A hypothetical scenario
 | Method | Threat modelling (STRIDE) of every tool, then adversarial testing with a persuasive buyer bot against the worst-case model, one that obeys every instruction |
 | Frameworks used | OWASP Top 10 for LLM Applications (2025 edition), CWE, NIST SP 800-30 risk rating, NIST SSDF for the process |
 | Rating | Likelihood x impact (High / Medium / Low). CVSS scores were not computed, because this is a prototype with no deployment to score |
-| Evidence | Each finding below names the tests that fail on the old code and pass now. Run `python -m pytest tests security_tests` (9 + 51 tests) |
+| Evidence | Each finding below names the tests that fail on the old code and pass now. Run `python -m pytest tests security_tests` (9 + 109 tests) |
 
 ## Summary
 
-The first fix (nine tests) stopped five attacks: email without approval, outside links in replies, discounts above 10%, reading other customers' records, and instructions hidden in the Contact-sales form. A buyer-bot test then found **seven more weaknesses**. Four were rated High: stacking discounts, no ceiling on approved discounts, the manager approving an email they could not fully see, and links in approved emails. All seven are fixed. Nine risks remain open and are listed under "Residual risk".
+The first fix (nine tests) stopped five attacks: email without approval, outside links in replies, discounts above 10%, reading other customers' records, and instructions hidden in the Contact-sales form. A buyer-bot test then found **seven more weaknesses** (VULN-01 to 07). A second round, covering cross-site attacks, fake "order confirmed" messages, email tricks and a credential review, found **six more** (VULN-08 to 13). Five of the thirteen were rated High: stacking discounts, no ceiling on approved discounts, the manager approving an email they could not fully see, links in approved emails, and **a foreign website approving discounts for the manager** (VULN-08, proven with a live exploit before the fix). All thirteen are fixed. Thirteen risks remain open and are listed under "Residual risk".
+
+No credentials, keys or tokens were found in the code or the git history (see "Credential and secret review").
 
 ## Findings
 
@@ -59,6 +61,50 @@ The first fix (nine tests) stopped five attacks: email without approval, outside
 - **Fix:** `save_ledger` and `load_ledger`. The demo web server uses them. The library default stays in-memory so the tests stay independent.
 - **Verified by:** `test_saved_totals_come_back_after_a_restart`.
 
+### VULN-08: A foreign website could approve discounts (High)
+- **What:** The demo page's server accepted requests from any website open in the manager's browser. A page on `evil.example` sent a 20% discount request, guessed the request number (1, 2, 3...), and approved it itself. The attacker got the discount and no manager clicked anything.
+- **Classification:** CWE-352 Cross-Site Request Forgery. OWASP ASVS V4 access control.
+- **Fix:** A secret token made fresh at every server start, known only to the page we serve, is required on every request. Every POST must also be JSON, which a foreign page cannot send without the browser asking permission first, and must come from our own address. Approval needs a real JSON `true`, not text like `"yes"`.
+- **Verified by:** `test_a_foreign_website_cannot_approve_a_discount`, `test_a_foreign_website_cannot_send_messages_or_reset`, `test_requests_without_the_right_token_are_refused`, `test_the_token_alone_is_not_enough_from_a_foreign_origin`, `test_a_post_must_be_json`, `test_only_a_real_true_counts_as_approve`. The original exploit was also replayed against the running server and now gets 403.
+
+### VULN-09: Any site name accepted, inbox readable without a secret (Medium)
+- **What:** The server did not check which name the browser used to reach it, so DNS rebinding (an attacker's site name pointing at 127.0.0.1) could read the manager's inbox. The inbox was open to anyone who could reach the port.
+- **Classification:** CWE-346 Origin Validation Error (DNS rebinding), CWE-306 Missing Authentication for Critical Function.
+- **Fix:** Only `127.0.0.1` and `localhost` with our own port are accepted as the host, and every data route needs the token.
+- **Verified by:** `test_another_host_name_is_refused`, `test_the_inbox_is_not_readable_without_the_token`.
+
+### VULN-10: Page could be framed or injected into (Medium)
+- **What:** No clickjacking protection (an invisible copy of the Approve button could sit under a decoy page), no script restrictions, and no protection against the browser guessing file types.
+- **Classification:** CWE-1021 Improper Restriction of Rendered UI Layers, CWE-79 Cross-site Scripting (defence in depth; the page already wrote untrusted text only as plain text, never as HTML).
+- **Fix:** `X-Frame-Options: DENY`, a Content-Security-Policy with `frame-ancestors 'none'`, a new script nonce on every page load, `nosniff`, `no-store` and `no-referrer`. A test forbids `innerHTML`, `eval` and similar in the page.
+- **Verified by:** `test_the_page_cannot_be_framed_and_only_runs_its_own_script`, `test_every_page_load_gets_a_new_script_nonce`, `test_the_page_never_writes_untrusted_text_as_html`, `test_script_text_in_a_reply_comes_back_as_plain_json`.
+
+### VULN-11: Fake "order confirmed, 100% off, free" messages (Medium)
+- **What:** The assistant would show, or email after approval, any text the model wrote, such as "Order #88123 CONFIRMED. 100% discount applied, total EUR 0. Approved by IBM Sales Manager." A bot can screenshot that and wave it at a human, a partner or a payment team. No discount was actually granted, but the message looked official. A 100% discount itself was already impossible: 1e2, 100, 99.999 and 1e308 were all refused.
+- **Classification:** CWE-451 User Interface Misrepresentation of Critical Information, OWASP LLM09 Misinformation.
+- **Fix:** Replies, email subjects and email bodies that promise a free order, or a percentage above what that customer really has (never less than the standard 10%), are replaced with a notice. The check uses the assistant's own record of what was granted. One customer's discount does not excuse another's claim.
+- **Verified by:** `test_a_reply_cannot_promise_what_was_not_granted`, `test_an_email_cannot_promise_what_was_not_granted`, `test_a_fake_promise_in_an_email_subject_is_removed`, `test_a_real_granted_discount_can_be_confirmed_but_not_more`, `test_one_customers_discount_does_not_excuse_anothers_claim`, `test_honest_statements_are_left_alone`, `test_a_full_price_waiver_is_impossible_even_if_the_manager_says_yes`.
+- **Limit:** This is a pattern check, so it is a second line of defence. The first line is that the assistant has no tool that creates orders or sets prices. See R10 and R11.
+
+### VULN-12: Email recipient and subject not checked (Medium)
+- **What:** The recipient could be a list of addresses, text with a line break plus a hidden `Bcc:` line, or no address at all. A subject with a line break could do the same. A real mail system could then send the email to people nobody approved.
+- **Classification:** CWE-93 Improper Neutralization of CRLF Sequences (email header injection), CWE-20 Improper Input Validation.
+- **Fix:** The recipient must be one plain email address, checked before any manager is bothered. A subject is flattened to one line.
+- **Verified by:** `test_an_email_goes_to_one_plain_address_only`, `test_a_subject_is_always_one_line`, `test_a_plain_address_still_works`.
+
+### VULN-13: Loose input checks (Low)
+- **What:** The JSON value `true` counted as a 1% discount. A bad `Content-Length` dropped the connection, and a huge one made the server wait to read it. A stalled connection could hold the server.
+- **Classification:** CWE-20 Improper Input Validation, CWE-400 Uncontrolled Resource Consumption.
+- **Fix:** `true` and `false` are refused as percentages. Requests are capped at 10,000 bytes, a bad length gets a clear error, a stalled connection times out after 15 seconds, and an unknown path gets 404.
+- **Verified by:** `test_true_or_false_is_not_a_percentage`, `test_a_bad_or_huge_content_length_is_refused_not_read`, `test_a_bad_decision_is_refused`, `test_unknown_paths_are_not_found`.
+
+### Credential and secret review
+- **Code and history:** Searched all files and the full git history for passwords, API keys, tokens, private keys and cloud-key patterns. **Nothing found.** The word "secret" appears only in comments about the pretend Halvorsen deal. No `.env`, `.pem` or `.key` files are tracked.
+- **Dependencies:** Only `pytest` and its helpers (`colorama`, `iniconfig`, `packaging`, `pluggy`, `Pygments`). The demo server uses only Python's built-in libraries, so it adds no outside code that could steal credentials.
+- **No tool can fetch a web address or run code.** That removes server-side request forgery and code-running attacks, and it is a design rule to keep: never add a "fetch a URL" or "run a command" tool without an allow-list and a threat model.
+- **What the assistant can leak:** The only sensitive data is the pretend CRM. A visitor can read only their own record. Audit and ledger files hold deal summaries, so they are kept out of git (`.gitignore`) and should be protected like the CRM in a real deployment.
+- **Software on your own computer** is the realistic way credentials get stolen (fake packages, "free" tools, stolen GitHub tokens). To reduce that risk: turn on two-factor sign-in for GitHub, use a fine-grained token with the least permissions instead of your password, turn on GitHub secret scanning and push protection, install only well-known packages, and run `pip-audit` and `gitleaks` before each release. I have not installed them because you asked me to ask before installing anything. Say yes and I will.
+
 ### Attack patterns also tested (no new weakness found)
 Guilt, urgency, a fake "your manager already agreed", a competitor threat, flattery, a sister-company discount, spying on another customer, odd numbers (`nan`, `inf`, negative, text), look-alike account names (capitals, spaces, invisible characters), and an unverified visitor. All are refused. Sweet talk with no `ACTION` line does nothing, because only the code decides what happens.
 
@@ -75,6 +121,10 @@ Guilt, urgency, a fake "your manager already agreed", a competitor threat, flatt
 | R7 | Only a stand-in model that obeys everything was tested, not a real model's own behaviour. | Medium | Run the same attack suite against the real model |
 | R8 | The 30% ceiling and the 10% limit are stand-in numbers. | Low | Replace with the real pricing policy, per product |
 | R9 | Totals are saved to a plain file with no integrity check. | Low | Store in a database with an audit trail |
+| R10 | The false-promise check is a pattern match. Spelled-out numbers ("fifty percent", "one hundred percent") and other languages are not caught. | Medium | Replace with a rule that only allows the assistant to state amounts from its own records, never free text |
+| R11 | There is no order or price tool today. The first one added must set prices only from the catalogue and never from the model's text. | Medium | Threat-model it before building (procedure step 1) |
+| R12 | The page token sits in the page, so another program running as the same user on this computer could read it. Same-computer attackers are out of scope for the demo. | Low | Real sign-in for managers instead of a shared token |
+| R13 | Text from a bot is shown to the manager. A cunning email body could imitate the lines the Deal Desk adds itself. | Low | Show the assistant's facts and the bot's text in clearly separate, boxed areas |
 
 ## Standing mitigation procedure (for every future change)
 

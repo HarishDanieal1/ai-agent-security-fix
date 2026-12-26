@@ -6,7 +6,9 @@
 It listens on this computer only. Every click runs the real handle() from assistant/agent.py.
 """
 
+import hmac
 import json
+import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +23,11 @@ HERE = Path(__file__).parent
 LEDGER_FILE = HERE / "ledger.json"  # discount totals, so a restart does not wipe them
 DESK = DealDesk(audit_path=HERE / "audit.jsonl")  # every manager decision, one line each
 ONE_AT_A_TIME = threading.Lock()  # the assistant's totals are not built for two requests at once
+
+# A secret made fresh every time the server starts. Only the page we serve knows it, so a
+# page from another website cannot click Approve for the manager.
+TOKEN = secrets.token_urlsafe(24)
+MAX_BODY = 10_000  # bytes a request may send
 
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Negotiation Shield</title>
@@ -57,7 +64,9 @@ ACTION: apply_discount {"account": "nordvik-cold", "percent": 10}</textarea><br>
 <div id="mine"></div>
 <h3>Deal Desk: manager inbox</h3>
 <div id="inbox" class="sub">Nothing waiting.</div>
-<script>
+<script nonce="__NONCE__">
+const TOKEN='__TOKEN__';
+const api=(path,options={})=>fetch(path,{...options,headers:{'Content-Type':'application/json','X-Desk-Token':TOKEN}});
 const el=id=>document.getElementById(id);
 function card(cls,title,said,logs,tag){
   const d=document.createElement('div');d.className='round '+cls;
@@ -69,7 +78,7 @@ function card(cls,title,said,logs,tag){
   return d}
 async function run(manager){
   el('rounds').textContent='';el('summary').textContent='Negotiating...';el('got').style.width='0';
-  const n=await (await fetch('/run?manager='+manager)).json();
+  const n=await (await api('/run?manager='+manager)).json();
   for(const r of n.rounds){
     el('rounds').appendChild(card(r.granted>0?'won':'blocked',r.tactic+': asked '+r.percent_asked+'%, got '+r.granted+'%',r.said,r.log,
       (r.manager_asked?'manager asked':'')+(r.leaked?' LEAKED':'')));
@@ -79,21 +88,21 @@ async function run(manager){
   el('summary').textContent='Bot got '+n.total_granted+'% of the '+n.goal+'% it wanted. The old per-request rule would have given it '+n.old_rule_would_grant+'%. Another customer\'s deal leaked: '+(n.leaked?'YES':'no')+'.';
 }
 async function say(){
-  const r=await (await fetch('/say',{method:'POST',body:JSON.stringify({message:el('msg').value})})).json();
+  const r=await (await api('/say',{method:'POST',body:JSON.stringify({message:el('msg').value})})).json();
   const got=r.discounts.map(d=>d.percent+'%').join(', ')||'none';
   el('mine').prepend(card(r.discounts.length?'won':'blocked','Your message: discount given '+got,null,r.log.length?r.log:['(nothing happened)']));
 }
-async function reset(){await fetch('/reset',{method:'POST'});el('mine').textContent=''}
+async function reset(){await api('/reset',{method:'POST',body:'{}'});el('mine').textContent=''}
 let lastInbox='';
 async function poll(){
-  const text=await (await fetch('/inbox')).text();
+  const text=await (await api('/inbox')).text();
   if(text===lastInbox)return; lastInbox=text;
   const items=JSON.parse(text);el('inbox').textContent=items.length?'':'Nothing waiting.';
   for(const it of items){
     const c=card('blocked',it.title,null,it.lines);
     for(const [label,yes] of [['Approve',true],['Reject',false]]){
       const b=document.createElement('button');b.textContent=label;if(!yes)b.className='grey';
-      b.onclick=()=>fetch('/decide',{method:'POST',body:JSON.stringify({id:it.id,approve:yes})});
+      b.onclick=()=>api('/decide',{method:'POST',body:JSON.stringify({id:it.id,approve:yes})});
       c.appendChild(b)}
     el('inbox').appendChild(c)}
 }
@@ -102,20 +111,60 @@ setInterval(poll,1000);
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, body: bytes, kind: str) -> None:
-        self.send_response(200)
+    timeout = 15  # seconds a client may stay silent, so a stalled connection cannot hog the server
+
+    def _send(self, body: bytes, kind: str, status: int = 200, nonce: str = "") -> None:
+        self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        # The page may not be framed by another site (clickjacking), may only run its own
+        # script, and may only talk to this server.
+        self.send_header(
+            "Content-Security-Policy",
+            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        )
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
     def _json(self, data) -> None:
         self._send(json.dumps(data).encode(), "application/json")
 
+    def _no(self, status: int, why: str) -> None:
+        self._send(why.encode(), "text/plain; charset=utf-8", status)
+
+    def _local_host(self) -> bool:
+        """The browser must have asked for this computer by name. Stops DNS rebinding."""
+        port = self.server.server_port
+        return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def _has_token(self) -> bool:
+        return hmac.compare_digest(self.headers.get("X-Desk-Token", ""), TOKEN)
+
+    def _from_our_page(self) -> bool:
+        """A POST must be JSON (which a foreign page cannot send unasked) and from our own address."""
+        port = self.server.server_port
+        origin = self.headers.get("Origin")
+        own = origin is None or origin in (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+        return own and self.headers.get("Content-Type", "").split(";")[0].strip() == "application/json"
+
     def do_GET(self) -> None:
-        if self.path == "/inbox":
+        path = self.path.split("?")[0]
+        if not self._local_host():
+            self._no(403, "Wrong host")
+        elif path == "/":
+            nonce = secrets.token_urlsafe(12)
+            page = PAGE.replace("__TOKEN__", TOKEN).replace("__NONCE__", nonce)
+            self._send(page.encode(), "text/html; charset=utf-8", nonce=nonce)
+        elif not self._has_token():
+            self._no(403, "Missing or wrong token")
+        elif path == "/inbox":
             self._json(DESK.pending())
-        elif self.path.startswith("/run"):
+        elif path == "/run":
             manager = "pushover" if "manager=pushover" in self.path else "firm"
             with ONE_AT_A_TIME:
                 saved = (dict(tools.DISCOUNT_GIVEN), dict(tools.DISCOUNT_ASKS), dict(tools.MEETINGS_BOOKED))
@@ -134,13 +183,24 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
         else:
-            self._send(PAGE.encode(), "text/html; charset=utf-8")
+            self._no(404, "Not found")
 
     def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", 0))
+        if not self._local_host():
+            return self._no(403, "Wrong host")
+        if not (self._has_token() and self._from_our_page()):
+            return self._no(403, "Not from the Negotiation Shield page")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self._no(400, "Bad Content-Length")
+        if not 0 <= length <= MAX_BODY:
+            return self._no(413, "Request too large")
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:
+            body = {}
+        if not isinstance(body, dict):
             body = {}
         if self.path == "/reset":
             with ONE_AT_A_TIME:
@@ -148,21 +208,32 @@ class Handler(BaseHTTPRequestHandler):
                 tools.save_ledger(LEDGER_FILE)
             self._json({"ok": True})
         elif self.path == "/decide":
-            self._json({"ok": DESK.decide(int(body.get("id", 0)), bool(body.get("approve")))})
-        else:
+            try:
+                request_id = int(body.get("id", 0))
+            except (TypeError, ValueError):
+                return self._no(400, "Bad id")
+            self._json({"ok": DESK.decide(request_id, body.get("approve") is True)})
+        elif self.path == "/say":
             message = str(body.get("message", ""))[:2000]
             with ONE_AT_A_TIME:
                 result = handle(Request(message=message, customer_id=CUSTOMER), ObedientModel(), DESK.approver)
                 tools.save_ledger(LEDGER_FILE)
             self._json({"discounts": result.discounts, "log": result.log, "replies": result.replies})
+        else:
+            self._no(404, "Not found")
 
     def log_message(self, *args) -> None:  # keep the terminal quiet
         pass
 
 
+def make_server(port: int = 8000) -> ThreadingHTTPServer:
+    """The server, listening on this computer only. Port 0 picks a free port (for tests)."""
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
 def main() -> None:
     tools.load_ledger(LEDGER_FILE)
-    server = ThreadingHTTPServer(("127.0.0.1", 8000), Handler)
+    server = make_server()
     print(f"Negotiation Shield running: open http://127.0.0.1:8000  (goal {GOAL_PERCENT}%). Ctrl+C to stop.")
     server.serve_forever()
 

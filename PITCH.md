@@ -37,9 +37,9 @@ Companies that let an AI assistant talk prices with customers: software and hard
 .\.venv\Scripts\python -m shield.demo                # terminal: bot vs assistant
 .\.venv\Scripts\python -m shield.web                 # web page at http://127.0.0.1:8000
 .\.venv\Scripts\python -m pytest                     # the original nine tests
-.\.venv\Scripts\python -m pytest security_tests      # 51 tests for the loopholes and attack patterns
+.\.venv\Scripts\python -m pytest security_tests      # 109 tests for the loopholes and attack patterns
 ```
 
 ## Security
 
-`SECURITY_REPORT.md` lists the seven weaknesses found and fixed (four rated High), the nine risks still open, and the procedure to follow for every future change.
+`SECURITY_REPORT.md` lists the thirteen weaknesses found and fixed (five rated High, including a live cross-site attack where a foreign website approved a discount for the manager), the thirteen risks still open, a credential review, and the procedure to follow for every future change.
