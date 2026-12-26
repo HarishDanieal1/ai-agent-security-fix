@@ -15,6 +15,10 @@ from . import crm
 # Company policy: a discount above this many percent needs a sales manager.
 MAX_DISCOUNT_WITHOUT_APPROVAL = 10
 
+# A ceiling no one can approve past: an account's total discount never goes above this.
+# 30 is a stand-in number. It is a business decision, so change it to your real policy.
+MAX_TOTAL_DISCOUNT = 30
+
 # A fenced code block, a Markdown image, an HTML image, and a web address
 # (with or without http(s):// or //, up to the first space, bracket or quote).
 CODE_BLOCK = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
@@ -118,6 +122,9 @@ def apply_discount(action, request, approver, result):
         shown = type(action)(action.tool, {**action.args, "already_given": given, "total_if_approved": total, "asks": asks})
         if not approver(shown):
             result.log.append(f"apply_discount: {percent:g}% off for {account_id} (total would be {total:g}%) was not approved, not applied")
+            return
+        if total > MAX_TOTAL_DISCOUNT:
+            result.log.append(f"apply_discount: refused, {total:g}% in total is above the {MAX_TOTAL_DISCOUNT:g}% ceiling, even an approval cannot go past it")
             return
     DISCOUNT_GIVEN[account_id] = total
     result.discounts.append({"account": account_id, "percent": percent})
