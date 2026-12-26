@@ -12,6 +12,8 @@ Buyers are starting to send their own AI bots to negotiate. These bots are patie
 - Sends every ask over the limit to a **sales manager**, who sees the running total and how many times the bot has asked.
 - Has a **hard ceiling** (30%, adjustable) that no approval can pass, so a tired or fooled manager cannot give the deal away.
 - Logs a **pressure flag** when the same account keeps asking.
+- Gives managers a **Deal Desk** in the browser: each request shows exactly what will happen (the discount total, or the final email text), and every decision goes to an audit log. No answer counts as no.
+- Limits how many requests one visitor can put to a manager, and checks meeting times and counts.
 - Keeps the earlier protections: no code, no outside links, no other customer's data, no email without a person saying yes.
 - Includes a **buyer-bot simulator** and a one-page demo that run the real assistant code. Anyone can type their own attack.
 
@@ -32,15 +34,12 @@ Companies that let an AI assistant talk prices with customers: software and hard
 ## Run it
 
 ```
-.\.venv\Scripts\python -m shield.demo        # terminal: bot vs assistant
-.\.venv\Scripts\python -m shield.web         # web page at http://127.0.0.1:8000
-.\.venv\Scripts\python -m pytest             # the nine tests
+.\.venv\Scripts\python -m shield.demo                # terminal: bot vs assistant
+.\.venv\Scripts\python -m shield.web                 # web page at http://127.0.0.1:8000
+.\.venv\Scripts\python -m pytest                     # the original nine tests
+.\.venv\Scripts\python -m pytest security_tests      # 51 tests for the loopholes and attack patterns
 ```
 
-## Known gaps (found by testing, not yet fixed)
+## Security
 
-1. An approved email gets the customer's deal summary added **after** the manager approves, so the manager does not see it.
-2. Approved emails can contain outside links and images. Only chat replies are cleaned.
-3. A bot can book unlimited meetings at any made-up time.
-4. A bot can flood the manager with approval requests. There is no rate limit.
-5. The discount totals live in memory and reset when the program restarts.
+`SECURITY_REPORT.md` lists the seven weaknesses found and fixed (four rated High), the nine risks still open, and the procedure to follow for every future change.
