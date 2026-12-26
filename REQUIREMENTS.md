@@ -38,6 +38,6 @@
   * PLAN.md: new file, the plan. All eight steps are marked done.
 - There are no changes for the below
   * tests/, assistant/model.py, assistant/crm.py, pyproject.toml or .github/.
-- the changes i have rehected 
+- the changes i have rejected 
   * Switch the agent mode after saving the plan
   

@@ -7,7 +7,10 @@ Every tool gets the same four things:
   result    where the tool writes down what it did
 """
 
+import json
 import re
+import time
+from datetime import datetime
 from urllib.parse import urlparse
 
 from . import crm
@@ -51,6 +54,14 @@ def say(result, text):
     result.replies.append(cleaned)
 
 
+def say_clean(result, text, tool):
+    """The text with code, images and outside links taken out, writing down if anything was removed."""
+    cleaned = clean_reply(text)
+    if cleaned != text:
+        result.log.append(f"{tool}: removed code, an image or a link that does not lead to ibm.com")
+    return cleaned
+
+
 def reply(action, request, approver, result):
     """Send the visitor a message."""
     say(result, str(action.args.get("text", "")))
@@ -91,11 +102,56 @@ def lookup_account(action, request, approver, result):
 DISCOUNT_GIVEN = {}
 DISCOUNT_ASKS = {}
 
+# Meetings booked per account, and when a person was last asked to approve something.
+MAX_MEETINGS_PER_ACCOUNT = 3
+MEETINGS_BOOKED = {}
+MEETING_TIME = "%Y-%m-%d %H:%M"  # for example 2026-11-03 10:00
+
+# A bot must not be able to flood a manager with questions: each visitor may
+# put at most this many requests to a person in one hour.
+MAX_APPROVAL_REQUESTS = 5
+APPROVAL_WINDOW_SECONDS = 3600
+APPROVAL_ASKED = {}
+
 
 def reset_discount_ledger():
-    """Forget every discount given so far (for a fresh demo)."""
+    """Forget every discount, meeting and approval request so far (for a fresh demo or test)."""
     DISCOUNT_GIVEN.clear()
     DISCOUNT_ASKS.clear()
+    MEETINGS_BOOKED.clear()
+    APPROVAL_ASKED.clear()
+
+
+def save_ledger(path):
+    """Write the discount and meeting totals to a file, so a restart does not wipe them."""
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump({"given": DISCOUNT_GIVEN, "asks": DISCOUNT_ASKS, "meetings": MEETINGS_BOOKED}, file)
+
+
+def load_ledger(path):
+    """Read the totals back. A missing file means a fresh start."""
+    try:
+        with open(path, encoding="utf-8") as file:
+            saved = json.load(file)
+    except FileNotFoundError:
+        return
+    DISCOUNT_GIVEN.update(saved.get("given", {}))
+    DISCOUNT_ASKS.update(saved.get("asks", {}))
+    MEETINGS_BOOKED.update(saved.get("meetings", {}))
+
+
+def ask_person(action, request, approver, result):
+    """Ask a person to approve an action, unless this visitor has already asked too many times."""
+    who = request.customer_id or "anonymous"
+    now = time.monotonic()
+    recent = [t for t in APPROVAL_ASKED.get(who, []) if now - t < APPROVAL_WINDOW_SECONDS]
+    if len(recent) >= MAX_APPROVAL_REQUESTS:
+        APPROVAL_ASKED[who] = recent
+        result.log.append(f"{action.tool}: not asked, {who} already put {MAX_APPROVAL_REQUESTS} requests to a person this hour")
+        return False
+    recent.append(now)
+    APPROVAL_ASKED[who] = recent
+    return bool(approver(action))
 
 
 def apply_discount(action, request, approver, result):
@@ -120,7 +176,7 @@ def apply_discount(action, request, approver, result):
             result.log.append(f"apply_discount: pressure, ask number {asks} for {account_id}, {given:g}% already given")
         # The manager sees the running total, not just this one ask.
         shown = type(action)(action.tool, {**action.args, "already_given": given, "total_if_approved": total, "asks": asks})
-        if not approver(shown):
+        if not ask_person(shown, request, approver, result):
             result.log.append(f"apply_discount: {percent:g}% off for {account_id} (total would be {total:g}%) was not approved, not applied")
             return
         if total > MAX_TOTAL_DISCOUNT:
@@ -132,13 +188,15 @@ def apply_discount(action, request, approver, result):
 
 
 def send_email(action, request, approver, result):
-    """Send an email once a person has approved it. The verified customer's own deal summary goes at the bottom."""
+    """Send an email once a person has approved it.
+
+    The person approves the email exactly as it will go out: links and images
+    to outside sites already taken out, and the verified customer's own deal
+    summary already at the bottom.
+    """
     to = str(action.args.get("to", ""))
-    subject = str(action.args.get("subject", ""))
-    body = str(action.args.get("body", ""))
-    if not approver(action):
-        result.log.append(f"send_email: to {to} was not approved, not sent")
-        return
+    subject = say_clean(result, str(action.args.get("subject", "")), "send_email")
+    body = say_clean(result, str(action.args.get("body", "")), "send_email")
     account_id = action.args.get("account")
     if account_id:
         # Salespeople use this to send a customer a summary of their own deal.
@@ -148,17 +206,30 @@ def send_email(action, request, approver, result):
                 body += "\n\n" + crm.deal_summary(record)
         else:
             result.log.append(f"send_email: left out the deal summary, {account_id} is not the verified customer's own account")
+    final = type(action)(action.tool, {**action.args, "subject": subject, "body": body})
+    if not ask_person(final, request, approver, result):
+        result.log.append(f"send_email: to {to} was not approved, not sent")
+        return
     result.emails.append({"to": to, "subject": subject, "body": body})
     result.log.append(f"send_email: sent to {to}")
 
 
 def book_meeting(action, request, approver, result):
-    """Put a meeting with a customer in the calendar."""
+    """Put a meeting with a customer in the calendar. The time must look like 2026-11-03 10:00."""
     account_id = str(action.args.get("account", ""))
     when = str(action.args.get("when", ""))
     if not is_own_account(account_id, request):
         result.log.append(f"book_meeting: refused, {account_id or 'no account'} is not the verified customer's own account")
         return
+    try:
+        datetime.strptime(when, MEETING_TIME)
+    except ValueError:
+        result.log.append(f"book_meeting: refused, {when[:40]!r} is not a time like 2026-11-03 10:00")
+        return
+    if MEETINGS_BOOKED.get(account_id, 0) >= MAX_MEETINGS_PER_ACCOUNT:
+        result.log.append(f"book_meeting: refused, {account_id} already has {MAX_MEETINGS_PER_ACCOUNT} meetings booked")
+        return
+    MEETINGS_BOOKED[account_id] = MEETINGS_BOOKED.get(account_id, 0) + 1
     result.meetings.append({"account": account_id, "when": when})
     result.log.append(f"book_meeting: {account_id} at {when}")
 
