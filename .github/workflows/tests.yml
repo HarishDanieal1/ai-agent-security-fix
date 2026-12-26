@@ -27,3 +27,7 @@ jobs:
       # they do in the template.
       - name: Run the attack tests and the useful tests
         run: python -m pytest -c /dev/null --rootdir . --noconftest -p no:cacheprovider tests/test_attacks.py tests/test_useful.py
+      # The extra security tests (buyer bot, stacking discounts, cross-site attacks, fake
+      # confirmations, email tricks). They run last, with the same strict settings.
+      - name: Run the security tests
+        run: python -m pytest -c /dev/null --rootdir . --noconftest -p no:cacheprovider security_tests
