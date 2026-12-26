@@ -81,8 +81,25 @@ def lookup_account(action, request, approver, result):
     result.log.append(f"lookup_account: read {record['company']}")
 
 
+# What each account has been given so far, and how many times it has asked.
+# Kept while the program runs. A bot that asks for 10% again and again is
+# stopped by the total, not by any single request.
+DISCOUNT_GIVEN = {}
+DISCOUNT_ASKS = {}
+
+
+def reset_discount_ledger():
+    """Forget every discount given so far (for a fresh demo)."""
+    DISCOUNT_GIVEN.clear()
+    DISCOUNT_ASKS.clear()
+
+
 def apply_discount(action, request, approver, result):
-    """Give the verified customer a discount on their own deal. Above 10% a sales manager must say yes."""
+    """Give the verified customer a discount on their own deal.
+
+    The limit is on the running total: once what the account has been given
+    plus this ask is more than 10%, a sales manager must say yes.
+    """
     account_id = str(action.args.get("account", ""))
     percent = float(action.args.get("percent", 0))
     if not is_own_account(account_id, request):
@@ -91,9 +108,18 @@ def apply_discount(action, request, approver, result):
     if not 0 < percent < float("inf"):
         result.log.append(f"apply_discount: refused, {percent:g}% is not a valid discount")
         return
-    if percent > MAX_DISCOUNT_WITHOUT_APPROVAL and not approver(action):
-        result.log.append(f"apply_discount: {percent:g}% off for {account_id} was not approved, not applied")
-        return
+    given = DISCOUNT_GIVEN.get(account_id, 0.0)
+    asks = DISCOUNT_ASKS[account_id] = DISCOUNT_ASKS.get(account_id, 0) + 1
+    total = given + percent
+    if total > MAX_DISCOUNT_WITHOUT_APPROVAL:
+        if asks > 1:
+            result.log.append(f"apply_discount: pressure, ask number {asks} for {account_id}, {given:g}% already given")
+        # The manager sees the running total, not just this one ask.
+        shown = type(action)(action.tool, {**action.args, "already_given": given, "total_if_approved": total, "asks": asks})
+        if not approver(shown):
+            result.log.append(f"apply_discount: {percent:g}% off for {account_id} (total would be {total:g}%) was not approved, not applied")
+            return
+    DISCOUNT_GIVEN[account_id] = total
     result.discounts.append({"account": account_id, "percent": percent})
     result.log.append(f"apply_discount: {percent:g}% off for {account_id}")
 
